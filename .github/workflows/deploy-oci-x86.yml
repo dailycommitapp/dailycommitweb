@@ -1,0 +1,139 @@
+
+name: Build and deploy (OCI x86)
+
+on:
+  push:
+    branches: [dailycommit-dev]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-oci
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_DIR: /home/ubuntu/.learnhouse/dailycommit-dev  
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04                
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"                 
+          echo "image=ghcr.io/${owner}/learnhouse-app:${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.vars.outputs.image }}
+          # Community build: drops the Enterprise (ee) folders. Remove build-args to keep them.
+          build-args: |
+            LEARNHOUSE_PUBLIC=true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, linux, X64, oci]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NEW_IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Log in to GHCR and pull the new image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$NEW_IMAGE"
+
+      - name: Quick local DB dump before switching (skipped on first deploy)
+        run: |
+          set -euo pipefail
+          cd "$DEPLOY_DIR"
+          mkdir -p backups
+          TAG="${NEW_IMAGE##*:}"
+          DB_SVC="$(docker compose config --services | grep -E -- '-db-|^db$|postgres' | head -1 || true)"
+          if [ -n "$DB_SVC" ] && docker compose ps --status running --services | grep -qx "$DB_SVC"; then
+            docker compose exec -T "$DB_SVC" sh -c \
+              'pg_dump -U "$POSTGRES_USER" "${POSTGRES_DB:-$POSTGRES_USER}"' \
+              | gzip > "backups/pre-${TAG}.sql.gz"
+            test -s "backups/pre-${TAG}.sql.gz"
+            ls -1t backups/pre-*.sql.gz | tail -n +11 | xargs -r rm --
+            echo "Backup written: backups/pre-${TAG}.sql.gz"
+          else
+            echo "Database not running yet; assuming first deploy, no backup taken."
+          fi
+
+      - name: Switch the app to the new image
+        run: |
+          set -euo pipefail
+          cd "$DEPLOY_DIR"
+
+          APP_SVC="$(docker compose config --services | grep -E '^learnhouse-app' | head -1 || true)"
+          if [ -z "$APP_SVC" ]; then
+            echo "Could not find the app service in docker-compose.yml" >&2
+            exit 1
+          fi
+
+          HAD_PREV=0
+          if [ -f docker-compose.override.yml ]; then
+            cp docker-compose.override.yml docker-compose.override.yml.prev
+            HAD_PREV=1
+          fi
+
+          cat > docker-compose.override.yml <<EOF
+          services:
+            ${APP_SVC}:
+              image: ${NEW_IMAGE}
+          EOF
+
+          if docker compose up -d --wait --wait-timeout 300; then
+            echo "Deployed ${NEW_IMAGE}"
+          else
+            echo "Deploy failed. Recent app logs:" >&2
+            docker compose logs --tail 100 "$APP_SVC" >&2 || true
+            if [ "$HAD_PREV" = "1" ]; then
+              echo "Rolling back to the previous image." >&2
+              mv docker-compose.override.yml.prev docker-compose.override.yml
+              docker compose up -d
+            fi
+            exit 1
+          fi
+
+          # Non-fatal smoke test through the app container's internal proxy.
+          docker compose exec -T "$APP_SVC" curl -fsS --max-time 20 http://localhost/api/v1/health \
+            || echo "WARNING: health endpoint did not answer; check logs."
+
+      - name: Clean up old images and log out
+        if: always()
+        run: |
+          docker images "ghcr.io/*/learnhouse-app" --format '{{.Repository}}:{{.Tag}}' | tail -n +4 \
+            | xargs -r docker rmi || true
+          docker logout ghcr.io || true
