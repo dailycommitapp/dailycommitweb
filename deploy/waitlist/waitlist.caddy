@@ -1,0 +1,14 @@
+dailycommit.co.za, www.dailycommit.co.za {
+	root * /srv/waitlist/current
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https://dev.dailycommit.co.za; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		Cache-Control "no-cache"
+	}
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=3600"
+	file_server
+}

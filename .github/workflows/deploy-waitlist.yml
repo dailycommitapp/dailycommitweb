@@ -1,0 +1,73 @@
+name: Deploy DailyCommit Waitlist
+
+on:
+  push:
+    branches: [waitlist]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dailycommit-waitlist-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/waitlist'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: waitlist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Refuse to deploy a site that the next existing dev deployment would erase.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dailycommit-dev
+          path: .dev-contract
+          persist-credentials: false
+      - name: Validate static site and persistent dev compatibility
+        run: |
+          set -Eeuo pipefail
+          python3 deploy/waitlist/check_compatibility.py .dev-contract
+          python3 -m unittest discover -s tests/waitlist -v
+          bash -n deploy/waitlist/deploy.sh
+      - name: Transfer and deploy static files over verified SSH
+        shell: bash
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$VM_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo 'Missing/invalid VM_HOST'; exit 1; }
+          [[ "$VM_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo 'Missing/invalid VM_USER'; exit 1; }
+          [[ -n "$VM_SSH_KEY" && -n "$VM_KNOWN_HOSTS" ]] || { echo 'Missing SSH key/trusted host keys'; exit 1; }
+          work=$(mktemp -d "$RUNNER_TEMP/waitlist.XXXXXX")
+          release="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          remote="/opt/dailycommit-waitlist/.incoming/$release"
+          remote_ready=false
+          cleanup() {
+            if [[ "$remote_ready" == true ]]; then
+              ssh "${ssh_options[@]}" "$VM_USER@$VM_HOST" "rm -rf -- '$remote'" || true
+            fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          printf '%s\n' "$VM_SSH_KEY" > "$work/key"
+          printf '%s\n' "$VM_KNOWN_HOSTS" > "$work/known_hosts"
+          chmod 600 "$work/key" "$work/known_hosts"
+          ssh-keygen -y -P '' -f "$work/key" >/dev/null
+          ssh_options=(-i "$work/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=5)
+          mkdir -p "$work/bundle/site"
+          cp -R waitlist/. "$work/bundle/site/"
+          cp deploy/waitlist/waitlist.caddy deploy/waitlist/deploy.sh "$work/bundle/"
+          (cd "$work/bundle"; find site -type f -print0 | sort -z | xargs -0 sha256sum; sha256sum waitlist.caddy deploy.sh) > "$work/bundle/checksums.sha256"
+          tar -C "$work/bundle" -czf "$work/site.tgz" .
+          ssh "${ssh_options[@]}" "$VM_USER@$VM_HOST" "umask 077; test -d /opt/dailycommit-waitlist && mkdir -p '$remote'"
+          remote_ready=true
+          scp "${ssh_options[@]}" "$work/site.tgz" "$VM_USER@$VM_HOST:$remote/site.tgz"
+          ssh "${ssh_options[@]}" "$VM_USER@$VM_HOST" "set -e; tar --no-same-owner -xzf '$remote/site.tgz' -C '$remote'; bash '$remote/deploy.sh' deploy '$remote' '$release'"
