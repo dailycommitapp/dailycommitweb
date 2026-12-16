@@ -3,3 +3,6 @@
 dev.dailycommit.co.za {
 	reverse_proxy app:80
 }
+
+# Optional persistent sites, kept outside dev release bundles. An empty glob is OK.
+import /srv/waitlist/caddy/*.caddy

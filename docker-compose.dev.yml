@@ -45,6 +45,8 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Persistent optional static site; dev releases must retain this mount.
+      - /opt/dailycommit-waitlist:/srv/waitlist:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:
